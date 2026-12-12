@@ -2,9 +2,10 @@
 if game:GetService("RunService"):IsServer() then
 	return
 end
-if game.PlaceId ~= 75260404327641 then
-	return
-end
+local sharedGame = game:GetService("ReplicatedStorage"):FindFirstChild("GameShared")
+local nativeGame = sharedGame ~= nil and sharedGame:FindFirstChild("Systems") ~= nil and sharedGame:FindFirstChild("Settings") ~= nil
+if game.PlaceId ~= 75260404327641 and not nativeGame then return end
+local LPH_NO_VIRTUALIZE = LPH_NO_VIRTUALIZE or function(fn) return fn end
 
 local ps = game:GetService("Players")
 local rs = game:GetService("RunService")
@@ -271,17 +272,18 @@ view.kitSettings = {
 		Enabled = false, Bind = "", Mode = "Все в радиусе", Style = "Орбиты",
 		Radius = 30, Rainbow = false, Color = Color3.fromRGB(255,90,90),
 		Count = 6, Size = 0.35, Speed = 2, Glow = true, ShowTeammates = true,
-		HudEnabled = false, HudHealth = true, HudAvatar = true, HudName = true,
+		HudEnabled = nativeGame, NativeHudInit = false, HudHealth = true, HudAvatar = true, HudName = true,
 		HudItem = true, HudX = 16, HudY = 220,
 	},
 }
 view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = false }
 ;(function()
-	if game.PlaceId ~= 75260404327641 then return end
-	local kitPath = "opus/kit-pvp-standalone-settings.json"
-	local backupPath = "opus/kit-pvp-standalone-settings.backup.json"
-	local flatPath = "opus-kit-pvp-standalone-settings.json"
-	local flatBackup = "opus-kit-pvp-standalone-settings.backup.json"
+	if game.PlaceId ~= 75260404327641 and not nativeGame then return end
+	local profile = nativeGame and "unspabil-pvp" or "kit-pvp-standalone"
+	local kitPath = "opus/"..profile.."-settings.json"
+	local backupPath = "opus/"..profile.."-settings.backup.json"
+	local flatPath = "opus-"..profile.."-settings.json"
+	local flatBackup = "opus-"..profile.."-settings.backup.json"
 	local function readConfig(path)
 		if type(readfile) ~= "function" then return nil end
 		local ok, data = pcall(function() return http:JSONDecode(readfile(path)) end)
@@ -301,8 +303,8 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 	end
 	local primary = newer(standaloneSaved,alternate)
 	local recovered = not primary and newer(readConfig(backupPath),readConfig(flatBackup))
-	local saved = primary or recovered or readConfig("opus/kit-pvp-settings.json")
-	local legacy = not saved and readConfig("opus/cfg.txt")
+	local saved = primary or recovered or (not nativeGame and readConfig("opus/kit-pvp-settings.json"))
+	local legacy = not nativeGame and not saved and readConfig("opus/cfg.txt")
 	for name, group in pairs(view.kitSettings) do
 		local entry = saved and (saved[name] or saved["Kit"..name]) or legacy and legacy["Kit"..name]
 		if type(entry) == "table" then
@@ -384,6 +386,252 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 	local master = view.kitSettings.Card
 	master.Enabled = true
 	local features = {}
+	local native = {}
+	local function loadNative()
+		local ok, problem=pcall(function()
+			native.event=sharedGame:WaitForChild("Remotes",5):WaitForChild("Event",5)
+			local client=lp:WaitForChild("PlayerScripts"):WaitForChild("Client",15)
+			assert(client,"Client missing")
+			native.input=require(client.Core.Input)
+			native.controller=require(client.Player.Controller)
+			native.hands=require(client.Player.Hands)
+			native.world=require(client.WorldView.World)
+			native.config=require(sharedGame.Settings.Config)
+			native.items=require(sharedGame.Data.Items.Items)
+			pcall(function() native.net=require(client.Core.Net) end)
+			assert(type(native.input.setVirtual)=="function" and type(native.hands.heldDef)=="function" and type(native.world.pick)=="function","Неподдерживаемые модули")
+			native.ready=true
+		end)
+		if not ok then native.ready=false;native.problem=tostring(problem);warn("[Opus] Unspabil adapter: "..native.problem) end
+		return ok
+	end
+	if nativeGame then
+		loadNative()
+		if not native.ready then
+			task.spawn(function()
+				for _=1,3 do
+					task.wait(3)
+					if not screenGui.Parent or loadNative() then break end
+				end
+				if screenGui.Parent then showToast(native.ready and "Unspabil: модули подключены" or "Unspabil: ошибка модулей, см. Output",native.ready==true) end
+			end)
+		end
+	end
+	local function nativePlayable()
+		local ch=lp.Character
+		return native.ready and screenGui.Parent and master.Enabled and not (screenGui.Enabled and frame.Visible)
+			and not uis:GetFocusedTextBox() and native.input.enabled~=false and not native.controller.locked
+			and native.controller.state~=nil and native.hands.inv~=nil and ch and ch:GetAttribute("Alive")==true
+			and lp:GetAttribute("Gamemode")~="spectator" and workspace:GetAttribute("JugHold")~=true
+	end
+	local function nativeRoot(ch)
+		return ch and (ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart)
+	end
+	local function nativeHealth(character,player,humanoid)
+		if not nativeGame then
+			return humanoid and humanoid.Health, humanoid and humanoid.MaxHealth or 100
+		end
+		local hp=character and tonumber(character:GetAttribute("Health"))
+		local max=character and tonumber(character:GetAttribute("MaxHealth"))
+		if player and typeof(player)=="Instance" then
+			hp=tonumber(player:GetAttribute("Health")) or hp
+			max=tonumber(player:GetAttribute("MaxHealth")) or max
+		end
+		return hp,math.max(max or 20,hp or 0,1)
+	end
+	local function nativeAlive(character,humanoid)
+		if nativeGame then return character~=nil and character:GetAttribute("Alive")==true end
+		return humanoid~=nil and humanoid.Health>0
+	end
+	local function nativeTicks(n)
+		local deadline=os.clock()+math.max(0.5,n*0.05+0.35)
+		local tick=(native.controller.tickCount or 0)+n
+		repeat rs.Heartbeat:Wait() until not screenGui.Parent or os.clock()>=deadline or (native.controller.tickCount or 0)>=tick
+	end
+	local nativeBusy=false
+	local function nativePress(action,n)
+		if native.input.isDown(action) then return false end
+		local ok,err=pcall(function()
+			native.input.setVirtual(action,true)
+			nativeTicks(n or 1)
+		end)
+		pcall(native.input.setVirtual,action,false)
+		if not ok then warn("[Opus] input: "..tostring(err)) end
+		return ok
+	end
+	local function nativeSelect(slot)
+		local inv=native.hands and native.hands.inv
+		if not inv or type(slot)~="number" or slot<1 or slot>9 then return false end
+		if inv.selected==slot then return true end
+		if not nativePress("hotbar"..tostring(slot),2) then return false end
+		return native.hands.inv and native.hands.inv.selected==slot
+	end
+	local function nativeSlot(predicate)
+		local inv=native.hands and native.hands.inv
+		if not inv then return nil end
+		for i=1,9 do local stack=inv.hotbar and inv.hotbar[i];if type(stack)=="table" and (tonumber(stack.count) or 1)>0 and predicate(stack) then return i,stack end end
+	end
+	local function nativeInventorySlot(predicate)
+		local inv=native.hands and native.hands.inv
+		if not inv then return end
+		for i=1,27 do
+			local stack=inv.inventory and inv.inventory[i]
+			if type(stack)=="table" and (tonumber(stack.count) or 1)>0 and predicate(stack) then return i,stack end
+		end
+	end
+	local function sameStack(a,b,ignoreCount)
+		if a==b then return true end
+		if type(a)~=type(b) then return false end
+		if type(a)~="table" then return false end
+		local function eq(x,y,root)
+			if type(x)~=type(y) then return false end
+			if type(x)~="table" then return x==y end
+			for k,v in pairs(x) do
+				if not (root and ignoreCount and k=="count") and not eq(v,y[k],false) then return false end
+			end
+			for k in pairs(y) do
+				if not (root and ignoreCount and k=="count") and x[k]==nil then return false end
+			end
+			return true
+		end
+		return eq(a,b,true)
+	end
+	local function stackSnapshot(value)
+		if type(value)~="table" then return value end
+		local result={}
+		for k,v in pairs(value) do result[k]=stackSnapshot(v) end
+		return result
+	end
+	local function nativeInventorySwap(index,slot)
+		if not native.net or type(native.net.send)~="function" then return false end
+		local inv=native.hands.inv
+		if not inv or inv.cursor or not inv.inventory or not inv.hotbar then return false end
+		if not index or index<1 or index>27 or slot<1 or slot>9 then return false end
+		-- Use the game's regular inventory hotbar-key operation and wait for its response.
+		local source,dest=stackSnapshot(inv.inventory[index]),stackSnapshot(inv.hotbar[slot])
+		local character=lp.Character
+		local ok,err=pcall(native.net.send,{a="inv",op="key",slot=index+10,target=slot})
+		if not ok then warn("[Opus] inventory: "..tostring(err));return false end
+		local deadline=os.clock()+1.2
+		repeat
+			rs.Heartbeat:Wait()
+			inv=native.hands.inv
+			if lp.Character~=character or not inv or not inv.inventory or not inv.hotbar then return false end
+			if sameStack(inv.hotbar[slot],source,false) and sameStack(inv.inventory[index],dest,false) then return true end
+		until os.clock()>=deadline or not screenGui.Parent
+		return false
+	end
+	local function nativeDirectedPress(action,aim,n)
+		local c=native.controller
+		local callbacks=c.beforeTick
+		if table.isfrozen(c) or type(callbacks)~="table" or table.isfrozen(callbacks) or native.input.isDown(action) then return false end
+		local original=c.look
+		local character=lp.Character
+		local active=true
+		local inTick=false
+		local direction=function(...) if active then return aim end;return original(...) end
+		local function restore()
+			if c.look==direction then c.look=original end
+		end
+		local function beginTick()
+			if active and lp.Character==character and screenGui.Parent then inTick=true;c.look=direction end
+		end
+		local function endTick()
+			inTick=false;restore()
+		end
+		table.insert(callbacks,1,beginTick)
+		table.insert(callbacks,endTick)
+		-- The input callback captures the click; beforeTick consumes it later.
+		-- Only these action phases override look; camera angles are untouched.
+		c.look=direction
+		local ok,err=pcall(function()
+			native.input.setVirtual(action,true)
+			task.defer(function() if not inTick then restore() end end)
+			nativeTicks(n or 2)
+		end)
+		active=false
+		restore()
+		local a=table.find(callbacks,beginTick)
+		if a then table.remove(callbacks,a) end
+		local b=table.find(callbacks,endTick)
+		if b then table.remove(callbacks,b) end
+		pcall(native.input.setVirtual,action,false)
+		if not ok then warn("[Opus] action direction: "..tostring(err)) end
+		return ok
+	end
+	-- Splash potions need a nearby solid surface directly below the player.
+	local function nativePotionGround()
+		if not native.ready or not native.world or not native.controller then return false end
+		local c=native.controller
+		local state=c.state
+		if not state or typeof(state.pos)~="Vector3" then return false end
+		local ok,hit=pcall(native.world.blockRay,state.pos+Vector3.new(0,0.15,0),Vector3.new(0,-1,0),1.4,{"Solid"})
+		return ok and hit~=nil and hit.part~=nil and typeof(hit.normal)=="Vector3" and hit.normal.Y>0.5
+	end
+	local function nativeUse(slot,action,aim,silent,holdTicks,inventoryIndex,expected)
+		if nativeBusy or not nativePlayable() then return false end
+		local h,c=native.hands,native.controller
+		local old=h.inv.selected
+		local yaw,pitch=c.yaw,c.pitch
+		local char=lp.Character
+		nativeBusy=true
+		local used=false
+		local transferred,displaced=false,nil
+		local ok,err=pcall(function()
+			if inventoryIndex then
+				local inv=h.inv
+				if not inv.inventory or not sameStack(inv.inventory[inventoryIndex],expected,false) or inv.cursor then return end
+				for i=9,1,-1 do if i~=old and not inv.hotbar[i] then slot=i;break end end
+				if not slot then
+					for i=9,1,-1 do
+						local stack=inv.hotbar[i]
+						if i~=old and stack and stack.id~="totem_of_undying" and stack.id~="ender_pearl" then slot=i;break end
+					end
+				end
+				if not slot then showToast("Автопотион: нет свободного слота хотбара",false);return end
+				displaced=stackSnapshot(inv.hotbar[slot])
+				transferred=nativeInventorySwap(inventoryIndex,slot)
+				if not transferred then showToast("Автопотион: перемещение не подтверждено",false);return end
+			end
+			if slot and slot~=old and not nativeSelect(slot) then return end
+			if not nativePlayable() or char~=lp.Character or slot and h.inv.selected~=slot then return end
+			if inventoryIndex and not sameStack(h.inv.hotbar[slot],expected,true) then return end
+			-- Recheck after moving/selecting a potion: the player may have left the edge.
+			if action=="use" and expected and native.items.def(expected).splash and not nativePotionGround() then return end
+			if silent and aim then
+				used=nativeDirectedPress(action,aim,holdTicks or 2)
+			else
+				if aim then c.yaw,c.pitch=math.atan2(-aim.X,-aim.Z),math.asin(math.clamp(aim.Y,-1,1)) end
+				used=nativePress(action,holdTicks or 2)
+			end
+		end)
+		if char==lp.Character then
+			if aim and not silent then c.yaw,c.pitch=yaw,pitch end
+			if slot and h.inv and h.inv.selected==slot and old~=slot and old then pcall(nativeSelect,old) end
+			if transferred and h.inv and h.inv.inventory and h.inv.hotbar then
+				-- Wait briefly for the inventory update following use.
+				local deadline=os.clock()+0.65
+				if used then
+					repeat
+						rs.Heartbeat:Wait()
+					until not screenGui.Parent or lp.Character~=char or os.clock()>=deadline
+						or not h.inv or not h.inv.hotbar or not sameStack(h.inv.hotbar[slot],expected,false)
+				end
+				local remaining=h.inv and h.inv.hotbar and h.inv.hotbar[slot]
+				if lp.Character==char and h.inv and h.inv.inventory and h.inv.hotbar and not h.inv.cursor
+					and sameStack(h.inv.inventory[inventoryIndex],displaced,false)
+					and (remaining==nil or sameStack(remaining,expected,true) or type(remaining)=="table" and remaining.id=="glass_bottle") then
+					if remaining~=nil or displaced~=nil then
+						local restoreOK,restored=pcall(nativeInventorySwap,inventoryIndex,slot)
+						if not restoreOK or not restored then showToast("Автопотион: возврат предмета не подтверждён",false) end
+					end
+				end
+			end
+		end
+		nativeBusy=false
+		if not ok then warn("[Opus] native action: "..tostring(err)) end
+		return ok and used
+	end
 
 	do
 		table.insert(features, {
@@ -490,6 +738,13 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		end
 		local function start()
 			stop()
+			if nativeGame then
+				if native.event then table.insert(connections,native.event.OnClientEvent:Connect(function(kind,data)
+					local ch=lp.Character
+					if kind=="hurt" and type(data)=="table" and ch and data.attacker==ch:GetAttribute("EntityId") and data.id~=data.attacker then play(false) end
+				end)) end
+				return
+			end
 			muteGameHits()
 			local combat = storage:FindFirstChild("VoxelCombat")
 			local feedback = combat and combat:FindFirstChild("Feedback")
@@ -1027,7 +1282,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		local function buildTrail(character)
 			destroyTrail()
 
-			local root = character:WaitForChild("HumanoidRootPart", 5)
+			local root = nativeGame and nativeRoot(character) or character:WaitForChild("HumanoidRootPart", 5)
 			if not active or owner.Character ~= character or not root then
 				return
 			end
@@ -1787,8 +2042,8 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 
 			local head = character:FindFirstChild("Head")
 			local humanoid = character:FindFirstChildOfClass("Humanoid")
-			local root = character:FindFirstChild("HumanoidRootPart")
-			if not head or not humanoid or not root then
+			local root = nativeRoot(character)
+			if not head or (not nativeGame and not humanoid) or not root then
 				return
 			end
 
@@ -1872,7 +2127,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			local function isValid(data, character)
 				return data.character == character
 					and data.head.Parent == character
-					and data.humanoid.Parent == character
+					and (nativeGame or data.humanoid and data.humanoid.Parent == character)
 					and data.root.Parent == character
 					and data.highlight.Parent == espFolder
 					and data.box.Parent == espFolder
@@ -1965,7 +2220,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 
 				if visible then
 					distance = (data.root.Position - origin).Magnitude
-					visible = distance <= CONFIG.MaxDistance and data.humanoid.Health > 0
+					visible = distance <= CONFIG.MaxDistance and nativeAlive(data.character,data.humanoid)
 				end
 
 				local teammate = isTeammate(player)
@@ -2033,14 +2288,15 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 						local height = math.abs(bottom.Y - top.Y)
 						local width = height * 0.6
 						if showHealth then
-							local ratio = math.clamp(data.humanoid.Health / math.max(data.humanoid.MaxHealth, 1), 0, 1)
+							local hp,maxHealth=nativeHealth(data.character,player,data.humanoid)
+							local ratio=hp and math.clamp(hp/maxHealth,0,1) or 0
 							local centerX = (top.X + bottom.X) / 2
 							local barHeight = math.max(3, height)
 							data.barBg.Size = UDim2.fromOffset(4, barHeight)
 							data.barBg.Position = UDim2.fromOffset(centerX + width / 2 + 5, (top.Y + bottom.Y) / 2)
 							data.missingHealth.Size = UDim2.fromScale(1, 1 - ratio)
 							data.hpLabel.Position = UDim2.new(1, 3, 1 - ratio, 0)
-							data.hpLabel.Text = tostring(math.ceil(data.humanoid.Health))
+							data.hpLabel.Text = hp and tostring(math.ceil(hp)) or "—"
 							healthShown = true
 						end
 						if showBox then
@@ -2218,6 +2474,10 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 
 	do
 		local TARGET_ESP = view.kitSettings.TargetESP
+		if nativeGame and not TARGET_ESP.NativeHudInit then
+			TARGET_ESP.HudEnabled=true
+			TARGET_ESP.NativeHudInit=true
+		end
 		local TARGET_MODES = {"Все в радиусе", "Ближайший"}
 		local TARGET_STYLES = {"Орбиты", "Спираль", "Искры", "Огоньки", "Осколки"}
 		local new, round, outline = ui.new, ui.round, ui.outline
@@ -2433,11 +2693,11 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 					if origin then
 						for _, player in ipairs(ps:GetPlayers()) do
 							local character = player.Character
-							local root = character and character:FindFirstChild("HumanoidRootPart")
+							local root = nativeRoot(character)
 							local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 							local allowed = TARGET_ESP.ShowTeammates or not isTeammate(player)
 
-							if player ~= lp and root and humanoid and humanoid.Health > 0 and allowed then
+							if player ~= lp and root and nativeAlive(character,humanoid) and allowed then
 								local distance = (root.Position - origin).Magnitude
 								if distance <= TARGET_ESP.Radius then
 									if TARGET_ESP.Mode == "Ближайший" then
@@ -2453,7 +2713,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 					end
 
 					if nearestPlayer then
-						targetWanted[nearestPlayer] = nearestPlayer.Character.HumanoidRootPart
+						targetWanted[nearestPlayer] = nativeRoot(nearestPlayer.Character)
 					end
 				end
 			end
@@ -2669,6 +2929,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			local lastTarget = nil
 			local appear = 0
 			local shownTarget, shownHumanoid = nil, nil
+			local dummyTargets=setmetatable({}, {__mode="k"})
 			local itemRefresh = 1
 			local itemIconTexture = ""
 			local itemIconKey = nil
@@ -2712,6 +2973,20 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 				if iconLayer then iconLayer:Destroy(); iconLayer = nil end
 				table.clear(iconPixels)
 				if name == "Неизвестно" then return end
+				if nativeGame then
+					local model=sharedGame.Assets.Models.Items:FindFirstChild(kind or name)
+					if model and model:IsA("Model") then
+						local viewport=Instance.new("ViewportFrame")
+						viewport.Size=UDim2.fromScale(1,1);viewport.BackgroundTransparency=1
+						viewport.Ambient=Color3.new(1,1,1);viewport.Parent=heldItemIcon
+						local clone=model:Clone();clone.Parent=viewport;clone:PivotTo(CFrame.identity)
+						local cf,size=clone:GetBoundingBox()
+						local camera=Instance.new("Camera");camera.FieldOfView=35;camera.Parent=viewport
+						camera.CFrame=CFrame.lookAt(cf.Position+Vector3.new(0,0,math.max(size.Magnitude,0.5)*1.5),cf.Position)
+						viewport.CurrentCamera=camera;iconLayer=viewport
+						return
+					end
+				end
 				local def, canonical = catalogEntry(config and config.Items, kind or name)
 				local block, canonicalBlock = catalogEntry(blocks and blocks.Blocks, blockKey or (def and def.blockIcon) or kind or name)
 				local resolved
@@ -2806,6 +3081,18 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			local function opponentHeldItem(player)
 				local character = player.Character
 				if not character then return "Неизвестно", "" end
+				if nativeGame then
+					local held=character:GetAttribute("Held")
+					if type(held)=="string" then
+						local id=held:match("([%w_]+)")
+						local models=sharedGame.Assets.Models.Items
+						if id and models:FindFirstChild(id) then return id,"",id end
+						for _,model in ipairs(models:GetChildren()) do
+							if held:find(model.Name,1,true) then return model.Name,"",model.Name end
+						end
+					end
+					return "Неизвестно",""
+				end
 				local tool = character:FindFirstChildOfClass("Tool")
 				if tool then return itemInfo(tool) end
 				for _, owner in ipairs({character, player}) do
@@ -2872,14 +3159,37 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 					local origin = (myRoot and myRoot.Position) or (camera and camera.CFrame.Position)
 					local best = math.huge
 					if origin then
-						for player in pairs(targets) do
-							local character = player.Character
-							local root = character and character:FindFirstChild("HumanoidRootPart")
-							local hum = character and character:FindFirstChildOfClass("Humanoid")
-							if root and hum then
-								local distance = (root.Position - origin).Magnitude
-								if distance < best then
-									best, target, humanoid = distance, player, hum
+						if nativeGame then
+							local function consider(character,player)
+								local root=nativeRoot(character)
+								local hum=character and character:FindFirstChildOfClass("Humanoid")
+								if character==lp.Character or not root or not nativeAlive(character,hum) then return end
+								if character:GetAttribute("Mode")~=lp:GetAttribute("Mode") then return end
+								if player and not TARGET_ESP.ShowTeammates and isTeammate(player) then return end
+								local distance=(root.Position-origin).Magnitude
+								if distance>math.max(1,TARGET_ESP.Radius) or distance>=best then return end
+								if not player then
+									player=dummyTargets[character]
+									if not player then
+										player={Character=character,Name=character.Name,DisplayName=character:GetAttribute("Dummy") and "Dummy" or character.Name,UserId=0,Parent=character}
+										dummyTargets[character]=player
+									end
+								end
+								best,target,humanoid=distance,player,hum
+							end
+							if native.ready then
+								for _,entry in ipairs(native.world.targets()) do consider(entry.model,ps:GetPlayerFromCharacter(entry.model)) end
+							else
+								for _,player in ipairs(ps:GetPlayers()) do if player~=lp then consider(player.Character,player) end end
+							end
+						else
+							for player in pairs(targets) do
+								local character = player.Character
+								local root = character and character:FindFirstChild("HumanoidRootPart")
+								local hum = character and character:FindFirstChildOfClass("Humanoid")
+								if root and hum then
+									local distance = (root.Position - origin).Magnitude
+									if distance < best then best,target,humanoid=distance,player,hum end
 								end
 							end
 						end
@@ -2893,7 +3203,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 					shownTarget, shownHumanoid = target, humanoid
 				end
 				appear += ((target and 1 or 0) - appear) * (1 - math.exp(-12 * dt))
-				if not target and (appear < 0.02 or not shownTarget or not shownTarget.Parent or not shownHumanoid) then
+				if not target and (appear < 0.02 or not shownTarget or not shownTarget.Parent or (not nativeGame and not shownHumanoid)) then
 					appear = 0
 					panel.Visible = false
 					itemPanel.Visible = false
@@ -2942,7 +3252,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 					lastTarget = target
 					shownHealth = nil
 					itemRefresh = 1
-					avatar.Image = "rbxthumb://type=AvatarHeadShot&id=" .. target.UserId .. "&w=150&h=150"
+					avatar.Image = target.UserId>0 and ("rbxthumb://type=AvatarHeadShot&id=" .. target.UserId .. "&w=150&h=150") or ""
 				end
 
 				local showAvatar = TARGET_ESP.HudAvatar
@@ -2985,11 +3295,11 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 				healthText.Visible = showHealth
 				barBack.Visible = showHealth
 				if showHealth then
-					local maxHealth = math.max(humanoid.MaxHealth, 1)
-					local health = math.clamp(humanoid.Health, 0, maxHealth)
-					shownHealth = shownHealth and (shownHealth + (health - shownHealth) * (1 - math.exp(-10 * dt))) or health
-					local ratio = math.clamp(shownHealth / maxHealth, 0, 1)
-					healthText.Text = string.format("%d / %d HP", math.ceil(health), math.ceil(maxHealth))
+					local health,maxHealth=nativeHealth(target.Character,target,humanoid)
+					if health then health=math.clamp(health,0,maxHealth) end
+					shownHealth=health and (shownHealth and (shownHealth+(health-shownHealth)*(1-math.exp(-10*dt))) or health) or nil
+					local ratio=shownHealth and math.clamp(shownHealth/maxHealth,0,1) or 0
+					healthText.Text=health and string.format("%g / %g HP",math.floor(health*10+0.5)/10,maxHealth) or "HP —"
 					healthText.Position = UDim2.fromOffset(left, y - 2)
 					healthText.Size = UDim2.new(1, -left - 10, 0, 12)
 					barBack.Position = UDim2.fromOffset(left, y + 12)
@@ -3079,9 +3389,9 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			character = character or lp.Character
 			local other = character ~= lp.Character
 			if other and not state.OtherPlayers then return end
-			local root = character and character:FindFirstChild("HumanoidRootPart")
+			local root = nativeRoot(character)
 			local human = character and character:FindFirstChildOfClass("Humanoid")
-			if not root or not human then return end
+			if not root or (not human and not nativeGame) then return end
 			local camera = workspace.CurrentCamera
 			if other and (not camera or (root.Position-camera.CFrame.Position).Magnitude>102.4) then return end
 			local total = math.clamp(math.floor((tonumber(state.BurstCount) or 300)+0.5),1,500)
@@ -3121,7 +3431,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 				repeat
 					x,y,z=rng:NextNumber(-1,1),rng:NextNumber(-1,1),rng:NextNumber(-1,1)
 				until x*x+y*y+z*z<=1
-				local foot=root.Position.Y-(human.HipHeight+root.Size.Y/2)
+				local foot=root.Position.Y-((human and human.HipHeight or 2)+root.Size.Y/2)
 				local pos=Vector3.new(root.Position.X+1.92*x/4,foot+5.76*(0.5+y/4),root.Position.Z+1.92*z/4)
 				local size=0.1*(rng:NextNumber()*0.5+0.5)*2*0.75*3.2
 				local color
@@ -3214,6 +3524,17 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			effects[folder]={connection=connection,other=other}
 		end
 		local function applyOverlay(gui)
+			if nativeGame then
+				if not gui:IsA("ViewportFrame") or gui.Name~="TotemPop" then return end
+				if state.HideOverlay and not overlays[gui] then
+					overlays[gui]={transparency=gui.ImageTransparency}
+					overlays[gui].connection=gui:GetPropertyChangedSignal("ImageTransparency"):Connect(function()
+						if running and state.HideOverlay and gui.ImageTransparency~=1 then gui.ImageTransparency=1 end
+					end)
+					gui.ImageTransparency=1
+				end
+				return
+			end
 			if not gui:IsA("ScreenGui") or gui.Name~="TotemActivation" then return end
 			if state.HideOverlay then
 				if not overlays[gui] then
@@ -3230,7 +3551,9 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			if not entry then return end
 			overlays[gui]=nil
 			entry.connection:Disconnect()
-			if restore and gui.Parent then gui.Enabled=entry.enabled end
+			if restore and gui.Parent then
+				if nativeGame then gui.ImageTransparency=entry.transparency else gui.Enabled=entry.enabled end
+			end
 		end
 		local function scanPops(initial)
 			for _,player in ipairs(ps:GetPlayers()) do
@@ -3255,19 +3578,31 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		local function start()
 			stop()
 			running=true
-			scanPops(true)
-			table.insert(connections,pg.ChildAdded:Connect(applyOverlay))
-			table.insert(connections,pg.ChildRemoved:Connect(function(gui) releaseOverlay(gui,false) end))
-			for _,gui in ipairs(pg:GetChildren()) do applyOverlay(gui) end
+			if nativeGame then
+				table.insert(connections,pg.DescendantAdded:Connect(applyOverlay))
+				table.insert(connections,pg.DescendantRemoving:Connect(function(gui) releaseOverlay(gui,false) end))
+				for _,gui in ipairs(pg:GetDescendants()) do applyOverlay(gui) end
+				if native.event then table.insert(connections,native.event.OnClientEvent:Connect(function(kind,data)
+					if kind~="fx" or type(data)~="table" or data.kind~="totem" or not native.ready then return end
+					for _,model in ipairs(native.world.models()) do
+						if model:GetAttribute("EntityId")==data.id then emit(false,model);break end
+					end
+				end)) end
+			else
+				scanPops(true)
+				table.insert(connections,pg.ChildAdded:Connect(applyOverlay))
+				table.insert(connections,pg.ChildRemoved:Connect(function(gui) releaseOverlay(gui,false) end))
+				for _,gui in ipairs(pg:GetChildren()) do applyOverlay(gui) end
+			end
 			local lastHide,lastParticles=state.HideOverlay,state.Particles
 			local elapsed=0
 			table.insert(connections,rs.Heartbeat:Connect(function(dt)
 				elapsed+=dt
-				if elapsed>=0.05 then elapsed=0; scanPops(false) end
+				if elapsed>=0.05 then elapsed=0; if not nativeGame then scanPops(false) end end
 				if lastHide~=state.HideOverlay then
 					lastHide=state.HideOverlay
 					if lastHide then
-						for _,gui in ipairs(pg:GetChildren()) do applyOverlay(gui) end
+						for _,gui in ipairs(nativeGame and pg:GetDescendants() or pg:GetChildren()) do applyOverlay(gui) end
 					else
 						for gui in pairs(overlays) do releaseOverlay(gui,true) end
 					end
@@ -3462,7 +3797,18 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		icon.BackgroundTransparency, icon.BorderSizePixel, icon.Parent = 1,0,pill
 		local storage = game:GetService("ReplicatedStorage")
 		local pixelModule = storage:FindFirstChild("PixelIcons")
-		if pixelModule then
+		if nativeGame then
+			pcall(function()
+				local model=sharedGame.Assets.Models.Items:FindFirstChild("totem_of_undying")
+				if not model then return end
+				local v=Instance.new("ViewportFrame")
+				v.Size=UDim2.fromScale(1,1);v.BackgroundTransparency=1;v.Parent=icon
+				local camera=Instance.new("Camera");camera.FieldOfView=35;camera.Parent=v;v.CurrentCamera=camera
+				local clone=model:Clone();clone.Parent=v;clone:PivotTo(CFrame.identity)
+				local cf,size=clone:GetBoundingBox()
+				camera.CFrame=CFrame.lookAt(cf.Position+Vector3.new(0,0,math.max(size.Magnitude,1)*1.5),cf.Position)
+			end)
+		elseif pixelModule then
 			pcall(function() require(pixelModule).Draw(icon,"totem",32) end)
 		end
 		local amount = Instance.new("TextLabel")
@@ -3520,6 +3866,16 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			return roots
 		end
 		local function countInventoryTotems()
+			if nativeGame then
+				local inv=native.hands and native.hands.inv
+				if not inv then return nil end
+				local total=0
+				local function add(v) if type(v)=="table" and v.id=="totem_of_undying" then total+=tonumber(v.count) or 1 end end
+				for _,v in pairs(inv.hotbar or {}) do add(v) end
+				for _,v in pairs(inv.inventory or {}) do add(v) end
+				add(inv.offhand)
+				return total
+			end
 			local roots = inventoryRoots()
 			if #roots == 0 then return nil end
 			local total = 0
@@ -3741,6 +4097,17 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			local bots = workspace:FindFirstChild("ArenaPvPBots")
 			if visuals then ignore[#ignore+1] = visuals end
 			if bots then ignore[#ignore+1] = bots end
+			if nativeGame and native.world and native.world.folder then
+				local solid=native.world.folder:FindFirstChild("Solid")
+				if solid then
+					params.FilterType=Enum.RaycastFilterType.Include
+					params.RespectCanCollide=false
+					params.FilterDescendantsInstances={solid}
+					return params
+				end
+				local projectiles=native.world.folder:FindFirstChild("Projectiles")
+				if projectiles then table.insert(ignore,projectiles) end
+			end
 			for _, player in ipairs(ps:GetPlayers()) do
 				if player.Character then ignore[#ignore+1] = player.Character end
 			end
@@ -3809,6 +4176,83 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			stop()
 			folder = Instance.new("Folder")
 			folder.Name, folder.Parent = "OpusProjectileMarkers", workspace
+			if nativeGame then
+				local heldPart
+				local elapsed=0
+				local function updateData(r,data)
+					r.position,r.velocity,r.remaining=data.pos,data.vel/0.05,0.05
+					r.gravity=math.clamp((tonumber(data.g) or 0.1)/0.0025,0,500)
+					r.drag=math.clamp(tonumber(data.drag) or 0.99,0,1)
+					r.part.Position=r.position
+					r.stopped=false
+				end
+				local event=native.event or sharedGame.Remotes:FindFirstChild("Event")
+				if event then table.insert(connections,event.OnClientEvent:Connect(function(action,data)
+					if not folder or type(data)~="table" or data.pid==nil then return end
+					local id=data.pid
+					if action=="proj" and data.kind=="pearl" and typeof(data.pos)=="Vector3" and typeof(data.vel)=="Vector3" then
+						if flights[id] then remove(flights[id].part) end
+						local part=Instance.new("Part")
+						part.Name="PearlFlightProxy";part.Size=Vector3.one*0.15
+						part.Transparency,part.Anchored=1,true
+						part.CanCollide,part.CanQuery,part.CanTouch=false,false,false
+						part.Position,part.Parent=data.pos,folder
+						local r=makeRecord(part,part)
+						r.flight,r.part,r.created=true,part,os.clock()
+						r.player=type(data.owner)=="number" and ps:GetPlayerByUserId(data.owner) or nil
+						updateData(r,data)
+						flights[id]=r
+						learnedSpeed,learnedGravity,learnedDrag=r.velocity.Magnitude,r.gravity,r.drag
+						if r.player==lp and lastAim and os.clock()-lastAim.time<1 then
+							learnedOffset=math.clamp((data.pos-lastAim.origin):Dot(lastAim.direction),-2,8)
+						end
+						predict(r,r.position,r.velocity,r.remaining,r.gravity,r.drag,rayParams())
+					elseif action=="projSync" and flights[id] and typeof(data.pos)=="Vector3" and typeof(data.vel)=="Vector3" then
+						updateData(flights[id],data)
+					elseif action=="projEnd" and flights[id] then
+						local r=flights[id];flights[id]=nil
+						if typeof(data.pos)=="Vector3" then showPin(r,data.pos) end
+						remove(r.part,true)
+					end
+				end)) end
+				table.insert(connections,rs.Heartbeat:Connect(function(dt)
+					if not folder then return end
+					elapsed+=dt
+					local redraw=elapsed>=0.066
+					if redraw then elapsed=0 end
+					local params=rayParams()
+					for id,r in pairs(flights) do
+						if os.clock()-r.created>15 or not r.part.Parent then flights[id]=nil;remove(r.part)
+						elseif not r.stopped then
+							local hit
+							r.position,r.velocity,r.remaining,hit=advance(r.position,r.velocity,r.remaining,r.gravity,r.drag,math.min(dt,0.15),params)
+							r.part.Position=r.position
+							if hit then r.stopped=true;showPin(r,hit.Position,hit.Normal);for _,line in ipairs(r.lines) do line.Visible=false end
+							elseif redraw then predict(r,r.position,r.velocity,r.remaining,r.gravity,r.drag,params) end
+						end
+					end
+					if not redraw then return end
+					local held=native.ready and native.hands.inv and native.hands.held()
+					local eye=native.ready and native.controller.eye()
+					if not held or held.id~="ender_pearl" or not eye then
+						if heldPart then remove(heldPart);heldPart:Destroy();heldPart=nil end
+						return
+					end
+					local aim=native.controller.look()
+					local origin=eye*(native.config.BLOCK or 3)
+					if not heldPart then
+						heldPart=Instance.new("Part")
+						heldPart.Size=Vector3.one*0.1;heldPart.Anchored=true;heldPart.Transparency=1
+						heldPart.CanCollide,heldPart.CanQuery,heldPart.CanTouch=false,false,false
+						heldPart.Parent=folder
+						local r=makeRecord(heldPart,heldPart);r.held=true;r.player=lp;r.trail.Enabled=false
+					end
+					heldPart.Position=origin
+					lastAim={time=os.clock(),origin=origin,direction=aim}
+					predict(tracked[heldPart],origin+aim*(learnedOffset or 1),aim*(learnedSpeed or 90),0.05,learnedGravity or 36,learnedDrag or 0.99,params)
+				end))
+				return
+			end
 			local storage = game:GetService("ReplicatedStorage")
 			local remotes = storage:FindFirstChild("Remotes")
 			local remote = remotes and remotes:FindFirstChild("ItemAction")
@@ -3930,8 +4374,10 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		local state = view.kitSettings.PotionPredict
 		local storage = game:GetService("ReplicatedStorage")
 		local config, icons
-		pcall(function() config = require(storage:WaitForChild("GameConfig", 3)) end)
-		pcall(function() icons = require(storage:WaitForChild("PixelIcons", 3)) end)
+		if not nativeGame then
+			pcall(function() config = require(storage:WaitForChild("GameConfig", 3)) end)
+			pcall(function() icons = require(storage:WaitForChild("PixelIcons", 3)) end)
+		end
 		local folder, connections, flights, preview = nil, {}, {}, nil
 		local observed = {}
 		local colors = {speed = Color3.fromHex("33ebff"), strength = Color3.fromHex("ffc700"),
@@ -4027,6 +4473,17 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			for _, player in ipairs(ps:GetPlayers()) do
 				if player.Character then table.insert(exclude,player.Character) end
 			end
+			if nativeGame and native.world and native.world.folder then
+				local solid=native.world.folder:FindFirstChild("Solid")
+				if solid then
+					ray.FilterType=Enum.RaycastFilterType.Include
+					ray.RespectCanCollide=false
+					ray.FilterDescendantsInstances={solid}
+					return ray
+				end
+				local projectiles=native.world.folder:FindFirstChild("Projectiles")
+				if projectiles then table.insert(exclude,projectiles) end
+			end
 			ray.FilterDescendantsInstances = exclude
 			return ray
 		end
@@ -4073,6 +4530,71 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			stop()
 			folder=Instance.new("Folder")
 			folder.Name,folder.Parent="OpusPotionPredict",workspace
+			if nativeGame then
+				local function potionDef(effect)
+					return {effect=effect,icon="potion"}
+				end
+				local function updateData(r,data)
+					r.p,r.v,r.remaining=data.pos,data.vel/0.05,0.05
+					r.g=math.clamp((tonumber(data.g) or 0.1)/0.0025,0,500)
+					r.d=math.clamp(tonumber(data.drag) or 0.99,0,1)
+					r.stopped=false
+				end
+				local event=native.event or sharedGame.Remotes:FindFirstChild("Event")
+				if event then table.insert(connections,event.OnClientEvent:Connect(function(action,data)
+					if not folder or type(data)~="table" or data.pid==nil then return end
+					local id=data.pid
+					if action=="proj" and data.kind=="potion" and not data.xp and typeof(data.pos)=="Vector3" and typeof(data.vel)=="Vector3" then
+						local effect=data.potion or (type(data.item)=="table" and data.item.potion) or "potion"
+						if type(effect)~="string" then effect="potion" end
+						if flights[id] then flights[id].group:Destroy() end
+						local r=makeRecord(effect,potionDef(effect))
+						updateData(r,data);r.created=os.clock();flights[id]=r
+						observed[effect]={speed=r.v.Magnitude,g=r.g,d=r.d}
+						observed.potion=observed[effect]
+						predict(r,r.p,r.v,r.remaining,r.g,r.d,params())
+					elseif action=="projSync" and flights[id] and typeof(data.pos)=="Vector3" and typeof(data.vel)=="Vector3" then
+						updateData(flights[id],data)
+					elseif action=="projEnd" and flights[id] then
+						local r=flights[id];flights[id]=nil;hide(r)
+						if typeof(data.pos)=="Vector3" then impact(r,data.pos) end
+						game:GetService("Debris"):AddItem(r.group,1.2)
+					end
+				end)) end
+				local elapsed=0
+				table.insert(connections,rs.Heartbeat:Connect(function(dt)
+					if not folder then return end
+					elapsed+=dt
+					local redraw=elapsed>=0.08
+					if redraw then elapsed=0 end
+					local ray=params()
+					for id,r in pairs(flights) do
+						if os.clock()-r.created>12 or not r.group.Parent then r.group:Destroy();flights[id]=nil
+						elseif not r.stopped then
+							local hit
+							r.p,r.v,r.remaining,hit=advance(r.p,r.v,r.remaining,r.g,r.d,math.min(dt,0.15),ray)
+							if hit then r.stopped=true;hide(r);impact(r,r.p)
+							elseif redraw then predict(r,r.p,r.v,r.remaining,r.g,r.d,ray) end
+						elseif redraw then impact(r,r.p) end
+					end
+					if not redraw then return end
+					local held=native.ready and native.hands.inv and native.hands.held()
+					local eye=native.ready and native.controller.eye()
+					if not state.Preview or not held or held.id~="splash_potion" or not eye then
+						if preview then preview.group:Destroy();preview=nil end
+						return
+					end
+					local effect=held.potion or "potion"
+					if not preview or preview.kind~=effect then
+						if preview then preview.group:Destroy() end
+						preview=makeRecord(effect,potionDef(effect))
+					end
+					local aim=native.controller.look()
+					local sample=observed[effect] or observed.potion
+					predict(preview,eye*(native.config.BLOCK or 3)+aim,aim*(sample and sample.speed or state.PreviewSpeed),0.05,sample and sample.g or 40,sample and sample.d or 0.99,ray)
+				end))
+				return
+			end
 			local remote=storage:FindFirstChild("Remotes")
 			remote=remote and remote:FindFirstChild("ItemAction")
 			if remote and remote:IsA("RemoteEvent") then
@@ -4568,6 +5090,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			return best, found
 		end
 		local function tryEquip()
+			if nativeGame then return end
 			if learning or view.kitActionLock.pearl or view.kitActionLock.totem or view.kitActionLock.potion or view.kitActionLock.crystal then return end
 			if frame.Visible and screenGui.Enabled then return end
 			if uis:GetFocusedTextBox() or (type(isrbxactive) == "function" and not isrbxactive()) then return end
@@ -4665,6 +5188,14 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		end
 		local throwing = false
 		local function throwPearl()
+			if nativeGame then
+				if not native.ready then showToast("Unspabil: модули не готовы, см. Output",false);return end
+				if not nativePlayable() or nativeBusy or native.hands.cooldownFraction("ender_pearl")>0 then return end
+				local slot=nativeSlot(function(stack) return stack.id=="ender_pearl" end)
+				if not slot then showToast("В хотбаре нет пёрла",false);return end
+				nativeUse(slot,"use")
+				return
+			end
 			if throwing or view.kitActionLock.totem or view.kitActionLock.potion or view.kitActionLock.crystal then return end
 			local character = lp.Character
 			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -4941,6 +5472,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			return lock.pearl or lock.totem or lock.potion or lock.crystal
 		end
 		local function canAct()
+			if nativeGame then return false end
 			return state.Enabled and master.Enabled and not actionBusy()
 				and not uis:GetFocusedTextBox() and not (frame.Visible and screenGui.Enabled)
 				and (type(isrbxactive) ~= "function" or isrbxactive())
@@ -5130,6 +5662,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		end
 
 		local function mayAttack()
+			if nativeGame then return false end
 			if not (master.Enabled and state.Enabled) then return false end
 			if runningClick or uis:GetFocusedTextBox() or (frame.Visible and screenGui.Enabled) then return false end
 			if view.kitSettings.AttackAura.Enabled then return false end
@@ -5220,6 +5753,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		end)
 
 		local function toggle(enabled)
+			if nativeGame then return end
 			if enabled and not canClick() then
 				showToast("Triggerbot: Potassium не поддерживает ЛКМ", false)
 			end
@@ -5274,6 +5808,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		end)
 
 		local function available()
+			if nativeGame then return false end
 			if destroyed or not (master.Enabled and state.Enabled) then return false end
 			if (frame.Visible and screenGui.Enabled) or uis:GetFocusedTextBox() then return false end
 			if type(isrbxactive) == "function" and not isrbxactive() then return false end
@@ -5785,6 +6320,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			return best
 		end
 		local function mayAttack()
+			if nativeGame then return false end
 			if destroyed or busy or not (master.Enabled and state.Enabled) then return false end
 			if not allowedWeaponEquipped(lp.Character) then return false end
 			if state.CritOnly and not state.BreakShield and not criticalReady() then return false end
@@ -5976,6 +6512,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		table.insert(features, {
 			name = "Attack Aura", source = state, key = "Enabled",
 			onToggle = function(enabled)
+				if nativeGame then return end
 				if enabled and not canClick() then
 					showToast("Attack Aura: Potassium не поддерживает ЛКМ", false)
 				end
@@ -6475,7 +7012,8 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		local storage = game:GetService("ReplicatedStorage")
 		local itemDefinitions = {}
 		pcall(function()
-			itemDefinitions = require(storage:WaitForChild("GameConfig")).Items or {}
+			local module=storage:FindFirstChild("GameConfig")
+			if module then itemDefinitions=require(module).Items or {} end
 		end)
 
 		local function normalize(value)
@@ -6697,6 +7235,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			end)
 		end
 		local function tick()
+			if nativeGame then return end
 			if busy or view.kitActionLock.pearl or view.kitActionLock.totem or view.kitActionLock.crystal then return end
 			if os.clock() - started < 1.5 or (frame.Visible and screenGui.Enabled)
 				or uis:GetFocusedTextBox() or (type(isrbxactive) == "function" and not isrbxactive()) then return end
@@ -6829,6 +7368,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			elapsed = 0
 		end
 		local function heartbeat(dt)
+			if nativeGame then return end
 			if dead then return end
 			elapsed += dt
 			if elapsed < 0.08 then return end
@@ -7096,6 +7636,323 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		screenGui.Destroying:Connect(function()
 			for _, c in ipairs(connections) do c:Disconnect() end
 			gui:Destroy()
+		end)
+	end
+
+	-- Unspabil gameplay adapter: uses the same feature state and original UI.
+	if nativeGame then
+		local settings=view.kitSettings
+		local actionTime={aura=-math.huge,trigger=-math.huge,totem=-math.huge,potion=-math.huge,tool=-math.huge}
+		local nextError=0
+		local stopped=false
+		local function report(err)
+			if os.clock()<nextError then return end
+			nextError=os.clock()+8
+			warn("[Opus] Unspabil: "..tostring(err))
+		end
+		local function kind()
+			local def=native.hands.heldDef()
+			return def and def.kind
+		end
+		local function critical()
+			local s=native.controller.state
+			return s and not s.onGround and not s.gliding and (tonumber(s.fallDistance) or 0)>0
+		end
+		local function healthOf(m)
+			local player=ps:GetPlayerFromCharacter(m)
+			local human=m:FindFirstChildOfClass("Humanoid")
+			local hp=nativeHealth(m,player,human)
+			return hp or math.huge
+		end
+		local function findTarget(g,assist)
+			local c,w=native.controller,native.world
+			local eye=c.eye()
+			if not eye then return end
+			local block=tonumber(native.config.BLOCK) or 3.2
+			local reach=tonumber(native.config.REACH) or 3
+			local radius=(tonumber(g.MaxDistance) or 10)/block
+			if not assist then
+				if g.AimMode=="Silent" then radius=math.min(radius,(tonumber(g.SilentDistance) or 12)/block) end
+				radius=math.min(radius,reach)
+			end
+			local best,dir,bestScore
+			local camera=workspace.CurrentCamera
+			for _,t in ipairs(w.targets()) do
+				local m=t.model
+				if m and m:GetAttribute("Alive")~=false then
+					local h=t.height or 1.8
+					local point=t.feet+Vector3.new(0,h*((assist and g.AimPart or g.SilentPart)=="Голова" and 0.83 or 0.55),0)
+					local delta=point-eye
+					if delta.Magnitude>0.01 and delta.Magnitude<=radius+h then
+						local direction=delta.Unit
+						local hit,dist=w.pick(eye,direction,radius)
+						local allowed=hit and hit.model==m
+						if allowed and assist and camera then
+							local projected,visible=camera:WorldToViewportPoint(point*block)
+							local screenDistance=(Vector2.new(projected.X,projected.Y)-camera.ViewportSize*0.5).Magnitude
+							allowed=visible and screenDistance<=(tonumber(g.Radius) or 155)
+						elseif allowed and g.AimMode=="Silent" then
+							local angle=math.deg(math.acos(math.clamp(c.look():Dot(direction),-1,1)))
+							allowed=angle<=math.min(180,(tonumber(g.SilentFov) or 360)*0.5)
+						end
+						if allowed then
+							local score=g.Priority=="По здоровью" and healthOf(m)*1000+(dist or delta.Magnitude) or (dist or delta.Magnitude)
+							if not bestScore or score<bestScore then best,dir,bestScore=t,direction,score end
+						end
+					end
+				end
+			end
+			return best,dir
+		end
+		local function launch(slot,action,aim,silent,holdTicks,inventoryIndex,expected)
+			task.spawn(function()
+				local ok,err=pcall(nativeUse,slot,action,aim,silent,holdTicks,inventoryIndex,expected)
+				if not ok then nativeBusy=false;report(err) end
+			end)
+		end
+		local lastTotemNotice=-math.huge
+		local function autoTotem(now)
+			if nativeBusy or not settings.AutoTotem.Enabled or now-actionTime.totem<0.25 then return false end
+			local inv=native.hands.inv
+			local function isTotem(v)
+				return type(v)=="table" and v.id=="totem_of_undying" and (tonumber(v.count) or 1)>0
+			end
+			if not inv or inv.cursor or isTotem(inv.offhand) then return false end
+			local slot=nativeSlot(isTotem)
+			local bagIndex
+			if not slot then bagIndex=nativeInventorySlot(isTotem) end
+			local source=slot or (bagIndex and bagIndex+10)
+			if not source then return false end
+			actionTime.totem=now
+			if not native.net or type(native.net.send)~="function" then
+				if now-lastTotemNotice>8 then
+					lastTotemNotice=now
+					showToast("Авто-тотем: модуль инвентаря недоступен",false)
+				end
+				return false
+			end
+			local character=lp.Character
+			nativeBusy=true
+			task.spawn(function()
+				local ok,err=pcall(function()
+					if not nativePlayable() or not settings.AutoTotem.Enabled or lp.Character~=character then return end
+					local current=native.hands.inv
+					local item=slot and current.hotbar and current.hotbar[slot] or bagIndex and current.inventory and current.inventory[bagIndex]
+					if current.cursor or isTotem(current.offhand) or not isTotem(item) then return end
+					-- Standard inventory key operation, with offhand as slot 10.
+					native.net.send({a="inv",op="key",slot=source,target=10})
+					local deadline=os.clock()+1.2
+					repeat
+						rs.Heartbeat:Wait()
+						if lp.Character~=character or not screenGui.Parent then return end
+						current=native.hands.inv
+						if current and isTotem(current.offhand) then return end
+					until os.clock()>=deadline
+					if os.clock()-lastTotemNotice>8 then
+						lastTotemNotice=os.clock()
+						showToast("Авто-тотем: игра не подтвердила перенос",false)
+					end
+				end)
+				nativeBusy=false
+				actionTime.totem=os.clock()
+				if not ok then report(err) end
+			end)
+			return true
+		end
+		local effectsDecoder
+		local lastPotionNotice=-math.huge
+		local potionAttempt={}
+		local potionCharacter
+		pcall(function() effectsDecoder=require(sharedGame.Systems.StatusEffects) end)
+		local function autoPotion(now)
+			local g=settings.AutoPotion
+			if not g.Enabled or now-actionTime.potion<0.15 then return false end
+			if potionCharacter~=lp.Character then
+				potionCharacter=lp.Character
+				table.clear(potionAttempt)
+			end
+			local effects=effectsDecoder and effectsDecoder.decode(lp:GetAttribute("Effects") or "") or {}
+			local options={{"Speed","speed"},{"Strength","strength"},{"FireResistance","fire_resistance"},{"Regeneration","regeneration"}}
+			local wanted=false
+			local waitingForGround=false
+			local waitingForEffect=false
+			for _,v in ipairs(options) do
+				if effects[v[2]] then potionAttempt[v[2]]=nil end
+				if g[v[1]] and not effects[v[2]] then
+					wanted=true
+					-- Different buffs may be used consecutively; do not waste a
+					-- second potion of the same kind while its effect is pending.
+					if now-(potionAttempt[v[2]] or -math.huge)<2.5 then
+						waitingForEffect=true
+						continue
+					end
+					local function matches(item)
+						local def=native.items.def(item)
+						if def.kind~="potion" or def.xp then return false end
+						local potion=native.items.Potions[item.potion]
+						if not potion then return false end
+						for _,effect in ipairs(potion.effects or {}) do if effect[1]==v[2] then return true end end
+						return false
+					end
+					local slot,stack=nativeSlot(matches)
+					local inventoryIndex
+					if not slot then inventoryIndex,stack=nativeInventorySlot(matches) end
+					if stack then
+						local def=native.items.def(stack)
+						if def.splash and not nativePotionGround() then
+							waitingForGround=true
+							continue
+						end
+						actionTime.potion=now
+						potionAttempt[v[2]]=now
+						local expected=stackSnapshot(stack)
+						if def.splash then
+							launch(slot,"use",Vector3.new(0,-1,0),true,1,inventoryIndex,expected)
+						else
+							launch(slot,"use",nil,false,(def.drinkTicks or 32)+3,inventoryIndex,expected)
+						end
+						return true
+					end
+				end
+			end
+			if wanted and not waitingForGround and not waitingForEffect and now-lastPotionNotice>15 then
+				lastPotionNotice=now
+				showToast("Автопотион: нужных зелий нет в инвентаре",false)
+			end
+			return false
+		end
+		local toolSlot,oldSlot,toolCharacter
+		local function restoreTool()
+			if toolSlot and native.hands and native.hands.inv and native.hands.inv.selected==toolSlot and toolCharacter==lp.Character and settings.AutoTool.Restore then
+				local slot=tonumber(settings.AutoTool.SwordSlot) or oldSlot
+				if slot then pcall(nativeSelect,slot) end
+			end
+			toolSlot,oldSlot,toolCharacter=nil,nil,nil
+		end
+		local function autoTool(now)
+			local g=settings.AutoTool
+			if not g.Enabled or not nativePlayable() or not native.input.isDown("attack") then restoreTool();return end
+			if now-actionTime.tool<0.15 then return end
+			actionTime.tool=now
+			local c,w=native.controller,native.world
+			local eye=c.eye()
+			if not eye then return end
+			local hit=w.blockRay(eye,c.look(),native.config.REACH or 3,{"Solid"})
+			if not hit or not hit.part or not tostring(hit.part.Name):lower():find("obsidian",1,true) then return end
+			local slot=tonumber(g.PickaxeSlot) or nativeSlot(function(v) return tostring(v.id):find("pickaxe",1,true)~=nil end)
+			if not slot or not native.hands.inv.hotbar[slot] then return end
+			if native.hands.inv.selected~=slot then
+				if not toolSlot then oldSlot=native.hands.inv.selected;toolCharacter=lp.Character end
+				nativeBusy=true
+				local ok,selected=pcall(nativeSelect,slot)
+				nativeBusy=false
+				if ok and selected then toolSlot=slot end
+			end
+		end
+		local function combatTick(now)
+			if nativeBusy or not nativePlayable() then return end
+			local h,c,w=native.hands,native.controller,native.world
+			if not h.inv or h.using then return end
+			if autoTotem(now) or autoPotion(now) then return end
+			autoTool(now)
+			if native.input.isDown("attack") or native.input.isDown("use") then return end
+			local aura,trigger=settings.AttackAura,settings.Triggerbot
+			local weapon=kind()
+			if aura.Enabled then
+				if now-actionTime.aura<math.clamp(tonumber(aura.Delay) or 0.25,0.08,1.5) then return end
+				if weapon~="sword" and weapon~="axe" and weapon~="mace" then return end
+				local target,dir=findTarget(aura,false)
+				if not target then return end
+				local axe
+				if aura.BreakShield and target.model:GetAttribute("Using")=="shield" then
+					axe=nativeSlot(function(v) return native.items.def(v).kind=="axe" end)
+				end
+				if not axe and aura.CritOnly and not critical() then return end
+				if h.strength()<(native.config.MIN_ATTACK_CHARGE or 0.15) and not axe then return end
+				actionTime.aura=now
+				launch(axe,"attack",dir,aura.AimMode=="Silent")
+			elseif trigger.Enabled then
+				if now-actionTime.trigger<math.clamp(tonumber(trigger.Delay) or 0.2,0.08,1.5) then return end
+				if trigger.SwordOnly and weapon~="sword" then return end
+				if trigger.CritOnly and not critical() then return end
+				if h.strength()<(native.config.MIN_ATTACK_CHARGE or 0.15) then return end
+				local eye=c.eye()
+				if not eye then return end
+				local max=math.min(native.config.REACH or 3,(tonumber(trigger.MaxDistance) or 10)/(native.config.BLOCK or 3.2))
+				if w.pick(eye,c.look(),max) then actionTime.trigger=now;launch(nil,"attack") end
+			end
+		end
+		local fovGui=Instance.new("ScreenGui")
+		fovGui.Name="OpusNativeAimFOV";fovGui.ResetOnSpawn=false;fovGui.IgnoreGuiInset=true;fovGui.Parent=pg
+		local circle=Instance.new("Frame");circle.AnchorPoint=Vector2.new(0.5,0.5);circle.Position=UDim2.fromScale(0.5,0.5);circle.BackgroundTransparency=1;circle.Visible=false;circle.Parent=fovGui
+		local corner=Instance.new("UICorner");corner.CornerRadius=UDim.new(1,0);corner.Parent=circle
+		local stroke=Instance.new("UIStroke");stroke.Color=C.accent;stroke.Thickness=1;stroke.Parent=circle
+		local aimConnection=rs.RenderStepped:Connect(function(dt)
+			local g=settings.AimAssist
+			local active=nativePlayable() and g.Enabled and not nativeBusy and not settings.AttackAura.Enabled
+			circle.Visible=active==true and g.ShowFOV
+			if circle.Visible then circle.Size=UDim2.fromOffset(g.Radius*2,g.Radius*2) end
+			if not active or g.HoldRMB and not uis:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then return end
+			local ok,err=pcall(function()
+				local _,dir=findTarget(g,true)
+				if not dir then return end
+				local c=native.controller
+				local yaw,pitch=math.atan2(-dir.X,-dir.Z),math.asin(math.clamp(dir.Y,-1,1))
+				local speed=math.clamp(tonumber(g.Speed) or 12,0,30)
+				local alpha=speed==0 and 1 or 1-math.exp(-speed*dt)
+				c.yaw+=math.atan2(math.sin(yaw-c.yaw),math.cos(yaw-c.yaw))*alpha
+				c.pitch+=(pitch-c.pitch)*alpha
+			end)
+			if not ok then report(err) end
+		end)
+		local savedUseMult=native.config and native.config.USE_MULT
+		local slowChanged=false
+		local function updateSlow()
+			if not native.config or table.isfrozen(native.config) then return end
+			local g=settings.NoSlow
+			local using=native.hands and native.hands.using
+			local enabled=g.Enabled and master.Enabled and using and ((not g.Eating) or using.kind=="eat")
+			if enabled then
+				if not slowChanged then savedUseMult=native.config.USE_MULT;slowChanged=true end
+				native.config.USE_MULT=1
+			elseif slowChanged then native.config.USE_MULT=savedUseMult;slowChanged=false end
+		end
+		local elapsed=0
+		local loop=rs.Heartbeat:Connect(function(dt)
+			if stopped then return end
+			elapsed+=dt
+			if elapsed<0.05 then return end
+			elapsed=0
+			local ok,err=pcall(function()
+				updateSlow()
+				if not nativePlayable() then restoreTool();return end
+				combatTick(os.clock())
+			end)
+			if not ok then report(err) end
+		end)
+		-- Explicitly report unsupported functions instead of silently running Kit PVP code.
+		local unsupported={AutoCrystal=true,AutoAnchor=true,AntiKnockback=true}
+		for key in pairs(unsupported) do
+			local group=settings[key]
+			if group then
+				group.Enabled=false
+				for _,feature in ipairs(features) do
+					if feature.source==group then
+						feature.desc="Не поддерживается текущим плейсом; настройки сохранены."
+						feature.onToggle=function(enabled)
+							if enabled then group.Enabled=false;showToast("Недоступно в этой игре",false);saveKit() end
+						end
+					end
+				end
+			end
+		end
+		if not native.ready then
+			showToast("Unspabil: модули игры не загрузились. Проверь Output.",false)
+		end
+		screenGui.Destroying:Connect(function()
+			stopped=true;loop:Disconnect();aimConnection:Disconnect();fovGui:Destroy()
+			if native.ready then restoreTool() end
+			if slowChanged and native.config then pcall(function() native.config.USE_MULT=savedUseMult end) end
 		end)
 	end
 

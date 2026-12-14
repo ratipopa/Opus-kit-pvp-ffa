@@ -260,6 +260,8 @@ view.kitSettings = {
 	AutoAnchor = {Enabled = false, Bind = "", Delay = 0.21},
 	AutoTool = {Enabled = false, Restore = true, PickaxeSlot = "Авто", SwordSlot = "Авто", Bind = ""},
 	NoSlow = {Enabled = false, Eating = true, BaseSpeed = "Авто", Bind = ""},
+	InventoryMove = {Enabled = false, Bind = ""},
+	ElytraSwap = {Enabled = false, Bind = "", SwapKey = "", RocketKey = ""},
 	AntiKnockback = {Enabled = false, Bind = "", BlockImpulses = true},
 	Triggerbot = {Enabled = false, Delay = 0.2, SwordOnly = true, CritOnly = false, MaxDistance = 10, Bind = ""},
 	AttackAura = {Enabled = false, Delay = 0.25, Priority = "По дистанции", MaxDistance = 10, CritOnly = false, BreakShield = false, AimMode = "По умолчанию", SilentMethod = "Авто", SilentFov = 360, SilentDistance = 12, SilentPart = "Голова", Bind = ""},
@@ -394,6 +396,8 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			assert(client,"Client missing")
 			native.input=require(client.Core.Input)
 			native.controller=require(client.Player.Controller)
+			pcall(function() native.inventoryScreen=require(client.UI.Screens.InventoryScreen) end)
+			pcall(function() native.controlsSettings=require(client.Core.Settings) end)
 			native.hands=require(client.Player.Hands)
 			native.world=require(client.WorldView.World)
 			native.config=require(sharedGame.Settings.Config)
@@ -596,6 +600,9 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 			if slot and slot~=old and not nativeSelect(slot) then return end
 			if not nativePlayable() or char~=lp.Character or slot and h.inv.selected~=slot then return end
 			if inventoryIndex and not sameStack(h.inv.hotbar[slot],expected,true) then return end
+			if action=="use" and expected and expected.id=="firework_rocket" then
+				if not c.state or not c.state.gliding or not sameStack(h.inv.hotbar[h.inv.selected],expected,true) then return end
+			end
 			-- Recheck after moving/selecting a potion: the player may have left the edge.
 			if action=="use" and expected and native.items.def(expected).splash and not nativePotionGround() then return end
 			if silent and aim then
@@ -7956,20 +7963,96 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		end)
 	end
 
+	-- InventoryMove: movement input only; inventory clicks and camera lock remain native.
+	if nativeGame then
+		local state=view.kitSettings.InventoryMove
+		local defaults={forward="W",back="S",left="A",right="D",jump="Space",sneak="LeftShift",sprint="LeftControl"}
+		local inputModule,original,wrapper
+		local retryConnection
+		local focused=true
+		local focusLost=uis.WindowFocusReleased:Connect(function() focused=false end)
+		local focusGained=uis.WindowFocused:Connect(function() focused=true end)
+		local guiService=game:GetService("GuiService")
+		local function active()
+			local ch=lp.Character
+			return state.Enabled and master.Enabled and screenGui.Parent and native.ready
+				and focused and not guiService.MenuIsOpen and not uis:GetFocusedTextBox()
+				and not (screenGui.Enabled and frame.Visible)
+				and native.controller.state~=nil and not native.controller.frozen
+				and native.controller.locked and native.input.enabled==false
+				and native.inventoryScreen and native.inventoryScreen.isOpen()
+				and ch and ch:GetAttribute("Alive")==true
+				and lp:GetAttribute("Gamemode")~="spectator"
+				and workspace:GetAttribute("JugHold")~=true
+		end
+		local function uninstall()
+			if retryConnection then retryConnection:Disconnect();retryConnection=nil end
+			if inputModule and inputModule.isDown==wrapper then inputModule.isDown=original end
+			inputModule,original,wrapper=nil,nil,nil
+		end
+		local function install()
+			if wrapper then return true end
+			if not native.ready or not native.inventoryScreen or not native.controlsSettings then return false end
+			local input=native.input
+			if table.isfrozen(input) or type(input.isDown)~="function" then return false end
+			inputModule,original=input,input.isDown
+			local fallback=original
+			wrapper=function(action,...)
+				if defaults[action] and active() then
+					local binds=native.controlsSettings.binds or {}
+					local name=binds[action]
+					if name==nil then name=defaults[action] end
+					local key
+					if typeof(name)=="EnumItem" and name.EnumType==Enum.KeyCode then key=name
+					elseif type(name)=="string" then
+						local ok,value=pcall(function() return Enum.KeyCode[name] end)
+						if ok then key=value end
+					end
+					return key~=nil and key~=Enum.KeyCode.Unknown and uis:IsKeyDown(key)
+				end
+				return fallback(action,...)
+			end
+			input.isDown=wrapper
+			return true
+		end
+		local function toggle(enabled)
+			uninstall()
+			if not enabled or install() then return end
+			local deadline=os.clock()+15
+			retryConnection=rs.Heartbeat:Connect(function()
+				if not state.Enabled or not screenGui.Parent or install() then
+					if retryConnection then retryConnection:Disconnect();retryConnection=nil end
+				elseif os.clock()>=deadline then
+					uninstall()
+					showToast("InventoryMove: модули управления недоступны",false)
+				end
+			end)
+		end
+		table.insert(features,{
+			name="InventoryMove",desc="Движение и прыжки с открытым инвентарём. Использует игровые бинды.",
+			source=state,key="Enabled",tab="Movement",onToggle=toggle,
+		})
+		screenGui.Destroying:Connect(function()
+			uninstall();focusLost:Disconnect();focusGained:Disconnect()
+		end)
+	end
+
 	local bindingFeature = nil
+	local bindingField, bindingTitle = "Bind", nil
 	local function refreshKitBindControls()
 		for _, refresh in ipairs(uiRefreshers) do refresh() end
 	end
-	local function beginFeatureBind(feature)
+	local function beginFeatureBind(feature,field,title)
 		bindingFeature = feature
-		showToast("Бинд «" .. feature.name .. "»: нажми клавишу (Backspace — убрать, Esc — отмена)", true)
+		bindingField,bindingTitle=field or "Bind",title or feature.name
+		showToast("Бинд «" .. bindingTitle .. "»: нажми клавишу (Backspace — убрать, Esc — отмена)", true)
 		refreshKitBindControls()
 	end
 	local function kitKeyName(value)
 		if typeof(value) == "EnumItem" then return value.Name end
 		return (tostring(value):match("([^%.]+)$") or "")
 	end
-	local function isReservedKitBind(key)
+	local function isReservedKitBind(key,exceptField)
 		if key == kitKeyName(MENU_STYLE.MenuKey) or key == kitKeyName(CONFIG.MenuKey) then
 			return "клавиша открытия меню"
 		end
@@ -7979,10 +8062,149 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		if key == view.kitSettings.AutoTotem.Key then
 			return "клавиша смены второй руки"
 		end
+		local elytra=view.kitSettings.ElytraSwap
+		if exceptField~="SwapKey" and key~="" and key==elytra.SwapKey then return "смена элитры" end
+		if exceptField~="RocketKey" and key~="" and key==elytra.RocketKey then return "запуск фейерверка" end
 		for _, bound in pairs(KEYBINDS) do
 			if bound == key then return "бинд другой карточки Opus" end
 		end
 		return nil
+	end
+	-- Elytra Swap: use the native equipment slot and normal item-use path.
+	local elytraAction
+	if nativeGame then
+		local state=view.kitSettings.ElytraSwap
+		local function isElytra(stack)
+			return type(stack)=="table" and stack.id=="elytra" and (tonumber(stack.count) or 1)>0
+		end
+		local function isChestplate(stack)
+			if type(stack)~="table" or (tonumber(stack.count) or 1)<=0 then return false end
+			local def=native.items.def(stack)
+			return def.kind=="armor" and def.slot=="chest"
+		end
+		local function swapChestSlot(slot,character)
+			local inv=native.hands.inv
+			if not inv or not inv.armor or not inv.hotbar or inv.cursor or lp.Character~=character then return false end
+			local beforeChest=stackSnapshot(inv.armor.chest)
+			local beforeHotbar=stackSnapshot(inv.hotbar[slot])
+			if not beforeHotbar then return false end
+			native.net.send({a="inv",op="key",slot=102,target=slot})
+			local deadline=os.clock()+1.2
+			repeat
+				rs.Heartbeat:Wait()
+				if lp.Character~=character or not screenGui.Parent then return false end
+				inv=native.hands.inv
+				if inv and inv.armor and inv.hotbar and sameStack(inv.armor.chest,beforeHotbar,true)
+					and sameStack(inv.hotbar[slot],beforeChest,true) then return true end
+			until os.clock()>=deadline
+			return false
+		end
+		local function equip()
+			if nativeBusy or not nativePlayable() then return end
+			local inv=native.hands.inv
+			if not inv or not inv.armor or inv.cursor then return end
+			if not native.net or type(native.net.send)~="function" then showToast("Elytra Swap: модуль инвентаря недоступен",false);return end
+			local wearingElytra=isElytra(inv.armor.chest)
+			local matches=wearingElytra and isChestplate or isElytra
+			local slot,stack=nativeSlot(matches)
+			local index
+			if not slot then index,stack=nativeInventorySlot(matches) end
+			if not stack then showToast(wearingElytra and "Elytra Swap: нагрудник не найден" or "Elytra Swap: элитра не найдена",false);return end
+			local expected=stackSnapshot(stack)
+			local character=lp.Character
+			nativeBusy=true
+			task.spawn(function()
+				local transferred,displaced,exchanged=false,nil,false
+				local previousChest
+				local ok,err=pcall(function()
+					if not state.Enabled or not nativePlayable() or lp.Character~=character then return end
+					local current=native.hands.inv
+					if not current or not current.armor or not current.hotbar or current.cursor then return end
+					if isElytra(current.armor.chest)~=wearingElytra then return end
+					if index then
+						if not current.inventory or not sameStack(current.inventory[index],expected,false) then return end
+						for i=9,1,-1 do if i~=current.selected and not current.hotbar[i] then slot=i;break end end
+						if not slot then
+							for i=9,1,-1 do
+								local item=current.hotbar[i]
+								if i~=current.selected and item and item.id~="totem_of_undying" and item.id~="ender_pearl" then slot=i;break end
+							end
+						end
+						if not slot then showToast("Elytra Swap: нет доступного слота хотбара",false);return end
+						displaced=stackSnapshot(current.hotbar[slot])
+						transferred=nativeInventorySwap(index,slot)
+						if not transferred then showToast("Elytra Swap: перенос не подтверждён",false);return end
+					end
+					current=native.hands.inv
+					if lp.Character~=character or not nativePlayable() or not state.Enabled or not current or current.cursor
+						or not current.hotbar or not sameStack(current.hotbar[slot],expected,true) then return end
+					previousChest=stackSnapshot(current.armor.chest)
+					exchanged=swapChestSlot(slot,character)
+					if not exchanged then showToast("Elytra Swap: смена брони не подтверждена",false) end
+				end)
+				-- Restore the temporary hotbar slot if its contents still belong to this transaction.
+				if transferred and lp.Character==character then
+					local restoreOK,restored=pcall(function()
+						local current=native.hands.inv
+						if not current or not current.inventory or not current.hotbar or current.cursor then return false end
+						if not sameStack(current.inventory[index],displaced,false) then return false end
+						local remaining=current.hotbar[slot]
+						if not sameStack(remaining,exchanged and previousChest or (not exchanged and expected or nil),true) then return false end
+						if remaining==nil and displaced==nil then return true end
+						return nativeInventorySwap(index,slot)
+					end)
+					if not restoreOK or not restored then showToast("Elytra Swap: проверь временный слот",false) end
+				end
+				nativeBusy=false
+				if not ok then warn("[Opus] Elytra Swap: "..tostring(err)) end
+			end)
+		end
+		local function rocket()
+			if nativeBusy or not nativePlayable() then return end
+			local hands=native.hands
+			if not native.controller.state.gliding then
+				showToast("Elytra Swap: фейерверк доступен во время полёта",false);return
+			end
+			if os.clock()-(hands.lastRocketAt or -math.huge)<0.3 then return end
+			local function matches(item)
+				return type(item)=="table" and item.id=="firework_rocket" and (tonumber(item.count) or 1)>0
+			end
+			local slot,stack=nativeSlot(matches)
+			local index
+			if not slot then index,stack=nativeInventorySlot(matches) end
+			if not stack then showToast("Elytra Swap: фейерверки не найдены",false);return end
+			local expected=stackSnapshot(stack)
+			task.spawn(function()
+				local ok,err=pcall(nativeUse,slot,"use",nil,false,1,index,expected)
+				if not ok then nativeBusy=false;warn("[Opus] Elytra Swap rocket: "..tostring(err)) end
+			end)
+		end
+		local feature={name="Elytra Swap",desc="Смена нагрудника и элитры; запуск фейерверка во время полёта.",
+			source=state,key="Enabled",tab="Movement",onToggle=function() end}
+		feature.settings=function(page)
+			for _,entry in ipairs({{"SwapKey","Бинд смены элитры"},{"RocketKey","Бинд фейерверка"}}) do
+				local field,label=entry[1],entry[2]
+				local row=Instance.new("TextButton")
+				row.Name=field;row.Size=UDim2.new(1,0,0,31);row.BackgroundColor3=C.card
+				row.BorderSizePixel=0;row.AutoButtonColor=false;row.Font=Enum.Font.GothamMedium
+				row.TextSize=11;row.TextColor3=C.text;row.Parent=page
+				local corner=Instance.new("UICorner");corner.CornerRadius=UDim.new(0,7);corner.Parent=row
+				local function refresh()
+					if not row.Parent then return end
+					local value=state[field]
+					row.Text=label..": "..((bindingFeature==feature and bindingField==field) and "Нажми…" or (value~="" and value or "Нет"))
+				end
+				row.MouseButton1Click:Connect(function() beginFeatureBind(feature,field,label) end)
+				table.insert(uiRefreshers,refresh);refresh()
+			end
+		end
+		table.insert(features,feature)
+		elytraAction=function(key)
+			if not state.Enabled then return false end
+			if state.SwapKey~="" and key==state.SwapKey then equip();return true end
+			if state.RocketKey~="" and key==state.RocketKey then rocket();return true end
+			return false
+		end
 	end
 	local kitBindInput = uis.InputBegan:Connect(function(input, processed)
 		if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
@@ -7990,29 +8212,30 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		if keyCode == Enum.KeyCode.Unknown then return end
 		local keyName = keyCode.Name
 		if bindingFeature then
-			local feature = bindingFeature
+			local feature,field,title = bindingFeature,bindingField,bindingTitle
 			bindingFeature = nil
+			bindingField,bindingTitle="Bind",nil
 			if not (frame.Visible and screenGui.Enabled) then return end
 			if keyCode == Enum.KeyCode.Escape then
 				showToast("Назначение отменено", false)
 			elseif keyCode == Enum.KeyCode.Backspace or keyCode == Enum.KeyCode.Delete then
-				feature.source.Bind = ""
+				feature.source[field] = ""
 				saveKit()
-				showToast("Бинд «" .. feature.name .. "» удалён", true)
+				showToast("Бинд «" .. (title or feature.name) .. "» удалён", true)
 			else
-				local conflict = isReservedKitBind(keyName)
+				local conflict = isReservedKitBind(keyName,field)
 				if conflict then
 					showToast("Клавиша " .. keyName .. " занята: " .. conflict, false)
 				else
 					for _, other in ipairs(features) do
-						if other ~= feature and other.source.Bind == keyName then
+						if (other ~= feature or field~="Bind") and other.source.Bind == keyName then
 							other.source.Bind = ""
 						end
 					end
-					feature.source.Bind = keyName
+					feature.source[field] = keyName
 					saveKit()
 					playToggleSound(true)
-					showToast("Бинд «" .. feature.name .. "»: " .. keyName, true)
+					showToast("Бинд «" .. (title or feature.name) .. "»: " .. keyName, true)
 				end
 			end
 			refreshKitBindControls()
@@ -8020,6 +8243,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		end
 		if processed or uis:GetFocusedTextBox() or (frame.Visible and screenGui.Enabled) then return end
 		if type(isrbxactive) == "function" and not isrbxactive() then return end
+		if elytraAction and elytraAction(keyName) then return end
 		if isReservedKitBind(keyName) then return end
 		for _, feature in ipairs(features) do
 			if feature.source.Bind == keyName then
@@ -8096,7 +8320,7 @@ view.kitActionLock = { pearl = false, totem = false, potion = false, crystal = f
 		Combat = {"AttackAura", "Triggerbot", "AimAssist", "AutoTotem", "AutoPotion", "AutoCrystal", "AutoAnchor", "ClickPearl"},
 		Visual = {"Pearl", "PotionPredict", "Totem", "Timer", "TotemCounter", "Watermark", "TargetESP", "ToggleSounds", "HitSound", "KeybindHUD"},
 		ESP = {},
-		Movement = {"NoSlow", "AntiKnockback", "AutoTool"},
+		Movement = {"NoSlow", "AntiKnockback", "AutoTool", "InventoryMove", "ElytraSwap"},
 	}
 	local assigned = {}
 
